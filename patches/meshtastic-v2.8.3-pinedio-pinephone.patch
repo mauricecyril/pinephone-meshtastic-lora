@@ -1,0 +1,1126 @@
+diff --git a/bin/config.d/lora-pinedio-pinephone-backplate.yaml b/bin/config.d/lora-pinedio-pinephone-backplate.yaml
+new file mode 100644
+index 000000000..dbb301cfa
+--- /dev/null
++++ b/bin/config.d/lora-pinedio-pinephone-backplate.yaml
+@@ -0,0 +1,18 @@
++Meta:
++  name: PineDio LoRa backplate on the original PinePhone (I2C bridge)
++  support: community
++# SX1262 behind an ATtiny84 I2C-to-SPI bridge at 0x28 on the pogo pins.
++# Original PinePhone: pogo I2C = TWI2 (1c2b400.i2c) = /dev/i2c-3; pogo INT = PL12 = 1f02c00.pinctrl line 12.
++# IRQ_GPIO_LINE: -1 polls the radio over I2C. Set 12 only after gpiomon shows PL12 toggling on RX/TX.
++Lora:
++  Module: sx1262
++  CS: 0
++  IRQ: 10
++  Busy: 11
++  spidev: i2c-bridge
++  I2CDevice: /dev/i2c-3
++  I2CAddress: 0x28
++  IRQ_GPIO_CHIP: 1f02c00.pinctrl
++  IRQ_GPIO_LINE: -1
++  IRQ_GPIO_EDGE: rising
++  DIO2_AS_RF_SWITCH: true
+diff --git a/src/main.cpp b/src/main.cpp
+index d5951c12f..6176af022 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -979,7 +979,7 @@ void setup()
+     SPI.begin(false);
+ #endif // HW_SPI1_DEVICE
+ #elif ARCH_PORTDUINO
+-    if (portduino_config.lora_spi_dev != "ch341") {
++    if (portduino_config.lora_spi_dev != "ch341" && portduino_config.lora_spi_dev != "i2c-bridge") {
+         SPI.begin();
+     }
+ #elif !defined(ARCH_ESP32) // ARCH_RP2040
+@@ -1594,6 +1594,15 @@ void loop()
+     if (portduino_config.lora_spi_dev == "ch341" && ch341Hal != nullptr) {
+         ch341Hal->checkError();
+     }
++#ifdef HAS_I2C_BRIDGE_HAL
++    if (portduino_config.lora_spi_dev == "i2c-bridge" && i2cBridgeHal && i2cBridgeHal->isInError()) {
++        portduino_status.LoRa_in_error = true;
++    }
++    if (portduino_config.lora_spi_dev == "i2c-bridge" && i2cBridgeHal && i2cBridgeHal->secondsWithoutAck() > 30) {
++        LOG_ERROR("LoRa I2C bridge has not answered for %us (backplate removed?), exiting", i2cBridgeHal->secondsWithoutAck());
++        exit(EXIT_FAILURE); // atexit cleanup runs; systemd restarts us once the backplate is back
++    }
++#endif
+     if (portduino_status.LoRa_in_error && rebootAtMsec == 0) {
+         LOG_ERROR("LoRa error detected, recovering");
+         router->addInterface(nullptr);
+@@ -1611,11 +1620,41 @@ void loop()
+                 exit(EXIT_FAILURE);
+             }
+         }
++#ifdef HAS_I2C_BRIDGE_HAL
++        else if (portduino_config.lora_spi_dev == "i2c-bridge") {
++            if (i2cBridgeHal) {
++                RadioLibHAL = nullptr; // the old interface is gone; don't leave a dangling HAL pointer
++                i2cBridgeHal.reset();
++                sleep(3);
++            }
++            // Ride out a brief loss of contact (backplate being reseated), then give up with a failure exit:
++            // reboot() would execv() in place forever, skipping the bridge cleanup and hiding it from systemd.
++            for (int waited = 0; !i2cBridgeHal; waited += 3) {
++                try {
++                    i2cBridgeHal = makeI2CBridgeHal();
++                } catch (std::exception &e) {
++                    if (waited >= 30) {
++                        LOG_ERROR("Could not reinitialize the LoRa I2C bridge for 30s: %s; exiting", e.what());
++                        exit(EXIT_FAILURE);
++                    }
++                    LOG_WARN("LoRa I2C bridge not answering yet (%s), retrying", e.what());
++                    sleep(3);
++                }
++            }
++        }
++#endif
+         auto rIf = initLoRa();
+         if (rIf) {
+             router->addInterface(std::move(rIf));
+             portduino_status.LoRa_in_error = false;
+-        } else {
++        }
++#ifdef HAS_I2C_BRIDGE_HAL
++        else if (portduino_config.lora_spi_dev == "i2c-bridge") {
++            LOG_ERROR("LoRa re-init over the I2C bridge failed, exiting so systemd can restart us cleanly");
++            exit(EXIT_FAILURE);
++        }
++#endif
++        else {
+             LOG_WARN("Reconfigure failed, rebooting");
+             if (screen) {
+                 screen->showSimpleBanner("Rebooting...");
+@@ -1659,5 +1698,11 @@ void loop()
+         mainDelay.delay(delayMsec);
+ #endif
+     }
++#ifdef HAS_I2C_BRIDGE_HAL
++    // The PinePhone Pro port saw the cooperative scheduler spin at 100% CPU with the I2C bridge, starving
++    // the TCP API. A 10 ms floor is far below LoRa airtime and keeps the phone's CPU (and battery) idle.
++    if (portduino_config.lora_spi_dev == "i2c-bridge")
++        usleep(10000);
++#endif
+ }
+ #endif
+diff --git a/src/mesh/RadioInterface.cpp b/src/mesh/RadioInterface.cpp
+index 917240630..a5dc149b4 100644
+--- a/src/mesh/RadioInterface.cpp
++++ b/src/mesh/RadioInterface.cpp
+@@ -444,6 +444,10 @@ std::unique_ptr<RadioInterface> initLoRa()
+     if (portduino_config.lora_spi_dev == "ch341") {
+         RadioLibHAL = ch341Hal.get(); // non-owning: the ch341 HAL stays owned by the global unique_ptr
+         ch341Hal->setRadioPins(portduino_config.lora_cs_pin.pin, portduino_config.lora_busy_pin.pin);
++#ifdef HAS_I2C_BRIDGE_HAL
++    } else if (portduino_config.lora_spi_dev == "i2c-bridge") {
++        RadioLibHAL = i2cBridgeHal.get(); // non-owning: owned by the global unique_ptr, like the ch341 HAL
++#endif
+     } else {
+         if (RadioLibHAL != nullptr) {
+             delete RadioLibHAL;
+diff --git a/src/mesh/RadioLibInterface.cpp b/src/mesh/RadioLibInterface.cpp
+index 8d4b17cda..81c173acc 100644
+--- a/src/mesh/RadioLibInterface.cpp
++++ b/src/mesh/RadioLibInterface.cpp
+@@ -997,6 +997,7 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
+         // check for short packets
+         if (payloadLen < 0) {
+             LOG_WARN("Ignore received packet too short");
++            I2C_BRIDGE_NOTE_BAD_FRAME();
+             rxBad++;
+             airTime->logAirtime(RX_ALL_LOG, rxMsec);
+         } else {
+diff --git a/src/mesh/RadioLibInterface.h b/src/mesh/RadioLibInterface.h
+index 127a9a416..0f5fa65d0 100644
+--- a/src/mesh/RadioLibInterface.h
++++ b/src/mesh/RadioLibInterface.h
+@@ -1,5 +1,12 @@
+ #pragma once
+ 
++#if defined(ARCH_PORTDUINO) && defined(PORTDUINO_LINUX_HARDWARE) && !defined(ARCH_PORTDUINO_WASM)
++void i2cBridgeNoteBadFrame(); // PortduinoGlue.cpp: lets the PineDio I2C bridge HAL spot a shifted MISO ring
++#define I2C_BRIDGE_NOTE_BAD_FRAME() i2cBridgeNoteBadFrame()
++#else
++#define I2C_BRIDGE_NOTE_BAD_FRAME()
++#endif
++
+ #include "MeshPacketQueue.h"
+ #include "RadioInterface.h"
+ #include "concurrency/NotifiedWorkerThread.h"
+@@ -591,6 +598,7 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
+                 // Meshtastic peer can send. calculateTimeOnAir() would multiply by it unchecked.
+                 if (rxCR < 1 || rxCR > 7) {
+                     LOG_WARN("Bogus RX coding rate %d from radio, use configured %d", rxCR, dr.lora.codingRate);
++                    I2C_BRIDGE_NOTE_BAD_FRAME();
+                 } else {
+                     // Go from raw header value to denominator
+                     if (rxCR < 5) {
+diff --git a/src/platform/portduino/ConfigCheck.cpp b/src/platform/portduino/ConfigCheck.cpp
+index 27941b32e..1d13af886 100644
+--- a/src/platform/portduino/ConfigCheck.cpp
++++ b/src/platform/portduino/ConfigCheck.cpp
+@@ -52,6 +52,12 @@ const std::map<std::string, std::set<std::string>> &schema()
+          {"Module",
+           "gpiochip",
+           "spidev",
++          "I2CDevice",
++          "I2CAddress",
++          "IRQ_GPIO_CHIP",
++          "IRQ_GPIO_LINE",
++          "IRQ_GPIO_EDGE",
++          "IRQ_GPIO_BIAS",
+           "spiSpeed",
+           "DIO2_AS_RF_SWITCH",
+           "DIO3_TCXO_VOLTAGE",
+@@ -597,6 +603,12 @@ const std::map<std::string, ValueSpec> &valueSpecs()
+         {"Lora.spiSpeed", {kInt, false}},
+         {"Lora.gpiochip", {kInt, false}},
+         {"Lora.spidev", {kString, false}},
++        {"Lora.I2CDevice", {kString, false}},
++        {"Lora.I2CAddress", {kInt, false}},
++        {"Lora.IRQ_GPIO_CHIP", {kString, false}},
++        {"Lora.IRQ_GPIO_LINE", {kInt, false}},
++        {"Lora.IRQ_GPIO_EDGE", {kString, false}},
++        {"Lora.IRQ_GPIO_BIAS", {kString, false}},
+         {"Lora.DIO2_AS_RF_SWITCH", {kBool, false}},
+         // Accepts a float (volts) or `true` (meaning 1.8V), so both are allowed here.
+         {"Lora.DIO3_TCXO_VOLTAGE", {kBoolOrFloat, false}},
+@@ -1022,7 +1034,7 @@ void checkSpidevPath(const std::string &file, const std::string &section, const
+ 
+     const std::string text = value.as<std::string>("");
+     const bool isLora = section == "Lora";
+-    if (isLora && text == "ch341")
++    if (isLora && (text == "ch341" || text == "i2c-bridge"))
+         return;
+     if (isLora && text.empty())
+         return; // the merged check reports this only if no later file supplies a path
+diff --git a/src/platform/portduino/I2CBridgeHal.h b/src/platform/portduino/I2CBridgeHal.h
+new file mode 100644
+index 000000000..09079e466
+--- /dev/null
++++ b/src/platform/portduino/I2CBridgeHal.h
+@@ -0,0 +1,762 @@
++#pragma once
++// I2C-to-SPI bridge HAL for the Pine64 PineDio LoRa backplate (ATtiny84 bridge + SX1262).
++//
++// Ported from puurpl/pinephonepro-lora (PinePhone Pro, Meshtastic 2.7.20) to Meshtastic 2.8.x and
++// adapted for the original PinePhone (Allwinner A64):
++//   * The hardware IRQ line is chosen by gpiochip (path, name or label) + line offset instead of a
++//     global "chip*32+line" number. That formula only holds on Rockchip; on the A64 the pogo INT pin
++//     is PL12, which lives on the R_PIO controller (label "1f02c00.pinctrl"), line 12.
++//   * On the A64 the pogo I2C bus (TWI2, PE14/PE15) and the INT pin (PL12) are separate pinctrl
++//     groups, so requesting the INT line does not disturb I2C the way GPIO3_A0 did on the RK3399.
++//   * One worker thread serves both hardware-IRQ and polled modes, so repeated attach/detach
++//     cycles (every RX/TX turnaround) never re-create or double-start a thread.
++//
++// Protocol (JF002/pinedio-lora-driver): write [0x01, mosi...] to 0x28, then read the MISO bytes back.
++
++#include "platform/portduino/PortduinoGlue.h"
++#include <RadioLib.h>
++
++#if defined(PORTDUINO_LINUX_HARDWARE) && !defined(ARCH_PORTDUINO_WASM)
++#define HAS_I2C_BRIDGE_HAL 1
++
++#include <algorithm>
++#include <atomic>
++#include <cerrno>
++#include <cstring>
++#include <dirent.h>
++#include <fcntl.h>
++#include <gpiod.h>
++#include <iostream>
++#include <linux/i2c-dev.h>
++#include <mutex>
++#include <stdexcept>
++#include <vector>
++#include <string>
++#include <sys/ioctl.h>
++#include <sys/time.h>
++#include <time.h>
++#include <thread>
++#include <unistd.h>
++
++#define I2C_BRIDGE_CMD_TRANSMIT 0x01
++#define I2C_BRIDGE_DEFAULT_ADDR 0x28
++#define I2C_BRIDGE_SYNC_MAX_BYTES 256
++#define I2C_BRIDGE_SPI_RETRIES 3
++#define I2C_BRIDGE_RETRY_DELAY_US 10000
++#define I2C_BRIDGE_SYNC_ATTEMPTS 3
++// Link health check: GetStatus (+ the LoRa sync word register once RadioLib has written it) this often.
++#define I2C_BRIDGE_HEALTH_INTERVAL_US 10000000UL
++// "Bogus RX coding rate" / "packet too short" frames within this window that trigger a health check
++#define I2C_BRIDGE_BAD_FRAME_BURST 3
++#define I2C_BRIDGE_BAD_FRAME_WINDOW_US 10000000UL
++// A bad-frame burst on a link that checks out healthy forces a radio re-init at most this often
++#define I2C_BRIDGE_FORCED_REINIT_MIN_US (5 * 60 * 1000000UL)
++// SX1262 IRQs that end an operation, i.e. what Meshtastic routes to DIO1: TX_DONE, RX_DONE, HEADER_ERR,
++// CRC_ERR, CAD_DONE, CAD_DETECTED, TIMEOUT. PREAMBLE_DETECTED and HEADER_VALID are also latched (Meshtastic
++// enables them to see a packet arriving) but they fire mid-packet: treating them as an interrupt makes
++// Meshtastic read the FIFO before RX_DONE ("Bogus RX coding rate 0", "packet too short").
++#define I2C_BRIDGE_DIO1_IRQS 0x03E3
++
++class I2CBridgeHal : public RadioLibHal
++{
++  public:
++    /**
++     * @param i2cDevice  e.g. /dev/i2c-3 (original PinePhone pogo bus, TWI2 @ 1c2b400)
++     * @param i2cAddr    ATtiny84 address, 0x28
++     * @param irqChip    gpiochip for the INT pin: "/dev/gpiochip1", "gpiochip1" or a label such as "1f02c00.pinctrl"
++     * @param irqLine    line offset on that chip (12 for PL12), or -1 to poll the SX1262 IRQ register over I2C
++     * @param irqFalling true to trigger on the falling edge instead of rising
++     * @param irqBias    "", "disable", "pull-up" or "pull-down"
++     * @param busyPin    virtual pin number given as Lora.Busy in the YAML, or -1. The SX1262 BUSY line is not
++     *                   wired to the phone; with no Busy pin RadioLib waits a fixed 50 ms before every command,
++     *                   so the HAL emulates BUSY from the time each command needs instead.
++     */
++    I2CBridgeHal(const std::string &i2cDevice, uint8_t i2cAddr = I2C_BRIDGE_DEFAULT_ADDR, const std::string &irqChip = "",
++                 int irqLine = -1, bool irqFalling = false, const std::string &irqBias = "", int busyPin = -1)
++        : RadioLibHal(0, 1, 0, 1, 1, 0), // INPUT, OUTPUT, LOW, HIGH, RISING, FALLING
++          i2cAddr(i2cAddr), irqLineOffset(irqLine), irqFallingEdge(irqFalling), busyPinVirtual(busyPin)
++    {
++        i2cFd = open(i2cDevice.c_str(), O_RDWR);
++        if (i2cFd < 0) {
++            throw std::runtime_error("I2CBridgeHal: could not open " + i2cDevice + ": " + std::strerror(errno));
++        }
++        if (ioctl(i2cFd, I2C_SLAVE, i2cAddr) < 0) {
++            close(i2cFd);
++            i2cFd = -1;
++            throw std::runtime_error("I2CBridgeHal: could not select I2C address " + std::to_string(i2cAddr));
++        }
++        if (!probePresent()) {
++            close(i2cFd);
++            i2cFd = -1;
++            throw std::runtime_error("I2CBridgeHal: nothing ACKs at I2C address " + std::to_string(i2cAddr) + " on " + i2cDevice +
++                                     " (backplate not attached or pogo pins not making contact?)");
++        }
++        std::cout << "I2CBridgeHal: opened " << i2cDevice << " addr 0x" << std::hex << (int)i2cAddr << std::dec << std::endl;
++
++        if (irqLine >= 0) {
++            setupIrqGpio(irqChip, irqBias);
++        } else {
++            std::cout << "I2CBridgeHal: no IRQ GPIO configured, will poll the SX1262 IRQ register over I2C" << std::endl;
++        }
++    }
++
++    ~I2CBridgeHal()
++    {
++        stopThread();
++        cleanupIrqGpio();
++        if (i2cFd >= 0) {
++            close(i2cFd);
++            i2cFd = -1;
++        }
++    }
++
++    void init() override { syncI2CBuffer(); }
++
++    // Leaves the ATtiny84 at a transaction boundary and the SX1262 in StandbyRC. Called on normal exit
++    // and from SIGTERM/SIGINT, so it only uses read()/write()/usleep(). Without it a mid-transaction exit
++    // can hang the ATtiny's USI state machine until the phone is fully powered off.
++    void term() override
++    {
++        if (i2cFd < 0 || terminated.exchange(true))
++            return;
++        irqEnabled = false;
++        // Do not interleave with a transfer in flight on another thread; give it up to ~50 ms.
++        bool locked = false;
++        for (int i = 0; i < 50 && !(locked = i2cMutex.try_lock()); i++)
++            usleep(1000);
++
++        uint8_t drain;
++        for (int i = 0; i < 16; i++) {
++            if (read(i2cFd, &drain, 1) != 1)
++                break;
++        }
++        usleep(1000);
++        uint8_t cmdIdle[] = {I2C_BRIDGE_CMD_TRANSMIT, 0x80, 0x00}; // SetStandby(STDBY_RC)
++        (void)::write(i2cFd, cmdIdle, sizeof(cmdIdle));
++        usleep(5000);
++        for (int i = 0; i < 4; i++) {
++            if (read(i2cFd, &drain, 1) != 1)
++                break;
++        }
++        usleep(1000);
++        if (locked)
++            i2cMutex.unlock();
++        const char msg[] = "I2CBridgeHal: clean shutdown complete\n";
++        (void)::write(STDOUT_FILENO, msg, sizeof(msg) - 1);
++    }
++
++    // ---- GPIO: CS, RESET and BUSY are driven by the ATtiny84, so these are mostly no-ops ----
++
++    void pinMode(uint32_t pin, uint32_t mode) override
++    {
++        (void)pin;
++        (void)mode;
++    }
++
++    void digitalWrite(uint32_t pin, uint32_t value) override
++    {
++        (void)pin;
++        (void)value;
++    }
++
++    uint32_t digitalRead(uint32_t pin) override
++    {
++        // RADIOLIB_NC = unconfigured BUSY/RESET. LOW = "not busy", so RadioLib's BUSY waits exit.
++        if (pin == RADIOLIB_NC)
++            return 0;
++        // Emulated BUSY: high until the last command's worst-case processing time has passed.
++        if (busyPinVirtual >= 0 && (int)pin == busyPinVirtual)
++            return micros() < busyUntilUs.load() ? 1 : 0;
++        // Any other pin RadioLib reads is DIO1/IRQ (leave Busy/Reset out of the YAML). It spins on
++        // while(!digitalRead(irq)) during CAD, so answer truthfully: the INT line if we have one, else
++        // the SX1262 IRQ flags over I2C. The PinePhone Pro port always answered 1 here, which made every
++        // CAD read its result before the scan finished. If the bridge is dead, say "asserted" so the
++        // loop can't spin forever; the main loop's LoRa_in_error recovery takes over.
++        if (inError || terminated)
++            return 1;
++        if (irqRequest && readIrqLine())
++            return 1;
++        return (readIrqFlagsOverI2C() & I2C_BRIDGE_DIO1_IRQS) ? 1 : 0;
++    }
++
++    void attachInterrupt(uint32_t interruptNum, void (*interruptCb)(void), uint32_t mode) override
++    {
++        (void)mode; // edge is fixed by the YAML (IRQ_GPIO_EDGE), RadioLib always asks for RISING
++        if (interruptNum == RADIOLIB_NC)
++            return;
++        irqPinVirtual = interruptNum;
++        irqCallback = interruptCb;
++        irqEnabled = true;
++        startThread();
++    }
++
++    void detachInterrupt(uint32_t interruptNum) override
++    {
++        if (interruptNum == RADIOLIB_NC)
++            return;
++        // Keep the thread; just stop delivering callbacks until the next attach.
++        irqEnabled = false;
++    }
++
++    // ---- Timing ----
++
++    void delay(unsigned long ms) override { delayMicroseconds(ms * 1000); }
++
++    void delayMicroseconds(unsigned long us) override
++    {
++        if (us == 0) {
++            sched_yield();
++            return;
++        }
++        usleep(us);
++    }
++
++    void yield() override { usleep(100); }
++
++    unsigned long millis() override
++    {
++        struct timeval tv;
++        gettimeofday(&tv, NULL);
++        return (tv.tv_sec * 1000ULL) + (tv.tv_usec / 1000ULL);
++    }
++
++    unsigned long micros() override
++    {
++        struct timeval tv;
++        gettimeofday(&tv, NULL);
++        return (tv.tv_sec * 1000000ULL) + tv.tv_usec;
++    }
++
++    long pulseIn(uint32_t pin, uint32_t state, unsigned long timeout) override
++    {
++        (void)pin;
++        (void)state;
++        (void)timeout;
++        return 0;
++    }
++
++    // ---- SPI, proxied over I2C ----
++
++    void spiBegin() override {}
++    void spiBeginTransaction() override {}
++    void spiEndTransaction() override {}
++    void spiEnd() override {}
++
++    // The ATtiny84 firmware (tiny-i2c-spi) takes at most 127 bytes per I2C write and hands MISO back
++    // through a 128-byte ring, so a long SPI transaction would wrap and corrupt it. SX1262 traffic only
++    // gets that long for WriteBuffer (0x0E) and ReadBuffer (0x1E) of big packets; those carry an explicit
++    // buffer offset, so they can be split into several shorter commands with identical effect.
++    static constexpr size_t I2C_BRIDGE_MAX_SPI_BYTES = 120;
++
++    void spiTransfer(uint8_t *out, size_t len, uint8_t *in) override
++    {
++        if (len == 0 || terminated)
++            return;
++        std::lock_guard<std::mutex> lock(i2cMutex);
++        trackRadioLibCommand(out, len);
++        if (len <= I2C_BRIDGE_MAX_SPI_BYTES) {
++            spiTransferLocked(out, len, in);
++            return;
++        }
++        // WriteBuffer: [0x0E, offset, data...]   ReadBuffer: [0x1E, offset, NOP, data...]
++        const size_t header = out[0] == 0x0E ? 2 : (out[0] == 0x1E ? 3 : 0);
++        if (header == 0) {
++            LOG_WARN("I2CBridgeHal: %zu-byte SPI command 0x%02x exceeds the bridge buffer", len, out[0]);
++            spiTransferLocked(out, len, in);
++            return;
++        }
++        const size_t dataLen = len - header, step = I2C_BRIDGE_MAX_SPI_BYTES - header;
++        uint8_t chunkOut[I2C_BRIDGE_MAX_SPI_BYTES], chunkIn[I2C_BRIDGE_MAX_SPI_BYTES];
++        for (size_t pos = 0; pos < dataLen && !inError; pos += step) {
++            const size_t n = std::min(step, dataLen - pos);
++            std::memcpy(chunkOut, out, header);
++            chunkOut[1] = (uint8_t)(out[1] + pos);
++            std::memcpy(chunkOut + header, out + header + pos, n);
++            spiTransferLocked(chunkOut, header + n, chunkIn);
++            if (pos == 0)
++                std::memcpy(in, chunkIn, header); // status bytes from the first chunk
++            std::memcpy(in + header + pos, chunkIn + header, n);
++        }
++    }
++
++    void spiTransferLocked(uint8_t *out, size_t len, uint8_t *in)
++    {
++        std::vector<uint8_t> writeBuf(len + 1);
++        writeBuf[0] = I2C_BRIDGE_CMD_TRANSMIT;
++        std::memcpy(writeBuf.data() + 1, out, len);
++
++        for (int attempt = 0; attempt < I2C_BRIDGE_SPI_RETRIES; attempt++) {
++            if (attempt > 0) {
++                LOG_WARN("I2CBridgeHal: retry %d/%d", attempt + 1, I2C_BRIDGE_SPI_RETRIES);
++                usleep(I2C_BRIDGE_RETRY_DELAY_US);
++            }
++            ssize_t written = ::write(i2cFd, writeBuf.data(), len + 1);
++            if (written != (ssize_t)(len + 1)) {
++                LOG_ERROR("I2CBridgeHal: I2C write failed (%zd/%zu): %s", written, len + 1, std::strerror(errno));
++                continue;
++            }
++            noteAck();
++            // The ATtiny84 hands MISO back one byte per I2C read from its circular buffer.
++            bool readOk = true;
++            for (size_t i = 0; i < len; i++) {
++                if (read(i2cFd, in + i, 1) != 1) {
++                    LOG_ERROR("I2CBridgeHal: I2C read failed at byte %zu/%zu: %s", i, len, std::strerror(errno));
++                    // The ATtiny still holds the unread MISO bytes, so even a successful retry leaves
++                    // every later read shifted. Have the health check verify the link right away.
++                    healthCheckRequested = true;
++                    readOk = false;
++                    break;
++                }
++            }
++            if (readOk) {
++                busyUntilUs = micros() + busyTimeUs(out[0]);
++                if (attempt > 0)
++                    LOG_INFO("I2CBridgeHal: recovered after %d retries", attempt);
++                return;
++            }
++        }
++        LOG_ERROR("I2CBridgeHal: I2C failed after %d attempts, flagging LoRa error", I2C_BRIDGE_SPI_RETRIES);
++        inError = true;
++        portduino_status.LoRa_in_error = true;
++    }
++
++    bool isInError() const { return inError; }
++
++    // One-byte read: true if the ATtiny84 ACKs. Consumes a ring byte, so only use it before a sync.
++    bool probePresent()
++    {
++        uint8_t b;
++        for (int i = 0; i < 3; i++) {
++            if (read(i2cFd, &b, 1) == 1) {
++                noteAck();
++                return true;
++            }
++            usleep(20000);
++        }
++        return false;
++    }
++
++    // Seconds since the bridge last ACKed anything (0 before the first transfer).
++    unsigned secondsWithoutAck() const
++    {
++        const uint64_t last = lastAckUs.load();
++        return last ? (unsigned)((nowUs() - last) / 1000000ULL) : 0;
++    }
++
++    // Called by RadioLibInterface for "Bogus RX coding rate" / "packet too short" frames. A burst of them is
++    // what a shifted MISO ring looks like from the outside, so verify the link straight away.
++    void noteBadFrame()
++    {
++        std::lock_guard<std::mutex> lock(badFrameMutex);
++        const uint64_t now = nowUs();
++        badFrameTimes[badFrameIdx++ % I2C_BRIDGE_BAD_FRAME_BURST] = now;
++        const uint64_t oldest = badFrameTimes[badFrameIdx % I2C_BRIDGE_BAD_FRAME_BURST];
++        if (badFrameIdx >= I2C_BRIDGE_BAD_FRAME_BURST && now - oldest < I2C_BRIDGE_BAD_FRAME_WINDOW_US) {
++            badFrameBurst = true;
++            healthCheckRequested = true;
++        }
++    }
++    bool hasHardwareIrq() const { return irqRequest != nullptr; }
++
++  private:
++    // Plain (unchunked) register read; caller holds the lock. Returns the data bytes.
++    std::vector<uint8_t> readRegLocked(uint16_t addr, size_t n)
++    {
++        std::vector<uint8_t> o(4 + n, 0), i(4 + n, 0);
++        o[0] = 0x1D;
++        o[1] = addr >> 8;
++        o[2] = addr & 0xFF;
++        spiTransferLocked(o.data(), o.size(), i.data());
++        return std::vector<uint8_t>(i.begin() + 4, i.end());
++    }
++
++    // ---- Link health: detect a shifted MISO ring (the ATtiny84 has no way to report it) ----
++    std::atomic<uint64_t> lastAckUs{0};
++    std::atomic<bool> healthCheckRequested{false};
++    std::atomic<bool> badFrameBurst{false};
++    std::atomic<int> expectedSyncWord{-1}; // LoRa sync word register 0x0740 as RadioLib last wrote it
++    std::atomic<bool> chipAsleep{false};
++    std::atomic<uint64_t> lastHealthUs{0};
++    uint64_t lastForcedReinitUs = 0;
++    std::mutex badFrameMutex;
++    uint64_t badFrameTimes[I2C_BRIDGE_BAD_FRAME_BURST] = {};
++    unsigned badFrameIdx = 0;
++    uint32_t syncSeed = 0;
++
++    static uint64_t nowUs()
++    {
++        struct timespec ts;
++        clock_gettime(CLOCK_MONOTONIC, &ts);
++        return (uint64_t)ts.tv_sec * 1000000ULL + ts.tv_nsec / 1000;
++    }
++
++    void noteAck() { lastAckUs = nowUs(); }
++
++    // Caller holds i2cMutex. Remember what the health check can compare against.
++    void trackRadioLibCommand(const uint8_t *out, size_t len)
++    {
++        chipAsleep = (out[0] == 0x84); // SetSleep; any other command wakes the chip
++        if (out[0] == 0x0D && len >= 5 && out[1] == 0x07 && out[2] == 0x40) // WriteRegister(0x0740, MSB, LSB)
++            expectedSyncWord = ((int)out[3] << 8) | out[4];
++    }
++
++    // Caller holds i2cMutex. GetStatus must report a real chip mode (STBY_RC..TX), and once RadioLib has set
++    // the sync word, reading it back must return exactly that. With the ring shifted, reads return stale
++    // bytes (often 0x00) and both checks fail.
++    bool linkLooksSaneLocked(uint8_t &statusOut, int &syncOut)
++    {
++        uint8_t so[2] = {0xC0, 0x00}, si[2] = {};
++        spiTransferLocked(so, sizeof(so), si);
++        statusOut = si[1];
++        syncOut = -1;
++        const uint8_t mode = (si[1] >> 4) & 7;
++        if (inError || si[1] == 0x00 || si[1] == 0xFF || mode < 2 || mode == 7)
++            return false;
++        const int want = expectedSyncWord.load();
++        if (want < 0)
++            return true;
++        auto r = readRegLocked(0x0740, 2);
++        syncOut = ((int)r[0] << 8) | r[1];
++        return !inError && syncOut == want;
++    }
++
++    // Runs on the IRQ thread. On a confirmed desync, hand over to main.cpp's LoRa_in_error recovery,
++    // which recreates this HAL (fresh sync) and re-runs the full radio init: RadioLib may have acted on
++    // shifted reads, so resyncing the bridge alone would leave its view of the chip wrong.
++    void runHealthCheck()
++    {
++        const bool requested = healthCheckRequested.exchange(false);
++        const uint64_t now = nowUs();
++        if (!requested && now - lastHealthUs < I2C_BRIDGE_HEALTH_INTERVAL_US)
++            return;
++        lastHealthUs = now;
++        if (inError || terminated || chipAsleep)
++            return;
++        uint8_t status = 0;
++        int sync = -1;
++        bool ok;
++        {
++            std::lock_guard<std::mutex> lock(i2cMutex);
++            ok = linkLooksSaneLocked(status, sync);
++            if (!ok && !inError) { // one more look, so a status read mid-transition can't trigger a re-init
++                usleep(2000);
++                ok = linkLooksSaneLocked(status, sync);
++            }
++        }
++        const bool burst = badFrameBurst.exchange(false);
++        if (!ok) {
++            LOG_ERROR("I2CBridgeHal: bridge out of sync (status 0x%02x, sync word 0x%04x, want 0x%04x), resync + radio re-init",
++                      status, sync & 0xFFFF, expectedSyncWord.load() & 0xFFFF);
++            inError = true;
++            portduino_status.LoRa_in_error = true;
++        } else if (burst) {
++            if (lastForcedReinitUs == 0 || now - lastForcedReinitUs > I2C_BRIDGE_FORCED_REINIT_MIN_US) {
++                LOG_WARN("I2CBridgeHal: burst of bad RX frames on a healthy-looking link, forcing radio re-init");
++                lastForcedReinitUs = now;
++                inError = true;
++                portduino_status.LoRa_in_error = true;
++            } else {
++                LOG_WARN("I2CBridgeHal: burst of bad RX frames, link checks out; re-init suppressed (rate limit)");
++            }
++        }
++    }
++
++    int i2cFd = -1;
++    uint8_t i2cAddr;
++    int irqLineOffset;
++    bool irqFallingEdge;
++    std::mutex i2cMutex;
++    int irqPinVirtual = -1;
++    struct gpiod_chip *irqChip = nullptr;
++    struct gpiod_line_request *irqRequest = nullptr;
++    std::atomic<bool> threadRunning{false};
++    std::atomic<bool> irqEnabled{false};
++    std::atomic<bool> inError{false};
++    std::atomic<bool> terminated{false};
++    std::thread irqThread;
++    std::atomic<void (*)(void)> irqCallback{nullptr};
++    int busyPinVirtual;
++    std::atomic<unsigned long> busyUntilUs{0};
++
++    // How long the SX1262 may hold BUSY after an opcode (datasheet section 8.3 and command timings), with margin.
++    // Every I2C transaction through the ATtiny84 already takes several hundred microseconds on its own.
++    static unsigned long busyTimeUs(uint8_t opcode)
++    {
++        switch (opcode) {
++        case 0x89: // Calibrate (all blocks ~3.5 ms)
++        case 0x98: // CalibrateImage
++            return 5000;
++        case 0x84: // SetSleep: the next command wakes the chip, which takes ~3.5 ms from cold start
++            return 4000;
++        case 0x80: // SetStandby
++        case 0x96: // SetRegulatorMode
++        case 0x97: // SetDIO3AsTCXOCtrl (TCXO start-up is handled by RadioLib's own delay)
++            return 1000;
++        default:
++            return 200;
++        }
++    }
++
++    void fireCallback()
++    {
++        auto cb = irqCallback.load();
++        if (irqEnabled && cb)
++            cb();
++    }
++
++    bool readIrqLine()
++    {
++        if (!irqRequest)
++            return false;
++        return gpiod_line_request_get_value(irqRequest, (unsigned int)irqLineOffset) == GPIOD_LINE_VALUE_ACTIVE;
++    }
++
++    // SX1262 GetIrqStatus (0x12): [0x12, NOP, NOP, NOP] -> [status, status, irqH, irqL]
++    uint16_t readIrqFlagsOverI2C()
++    {
++        uint8_t out[] = {0x12, 0x00, 0x00, 0x00};
++        uint8_t in[4] = {};
++        spiTransfer(out, sizeof(out), in);
++        return ((uint16_t)in[2] << 8) | in[3];
++    }
++
++    void startThread()
++    {
++        if (threadRunning.exchange(true))
++            return;
++        irqThread = std::thread([this]() {
++            if (irqRequest)
++                hardwareIrqLoop();
++            else
++                pollingIrqLoop();
++        });
++    }
++
++    void stopThread()
++    {
++        irqEnabled = false;
++        threadRunning = false;
++        if (irqThread.joinable())
++            irqThread.join();
++    }
++
++    // Edge events from the INT pin. Every 100 ms without an edge we also look at the line level:
++    // if DIO1 is still asserted (an edge that happened while callbacks were detached), fire anyway.
++    void hardwareIrqLoop()
++    {
++        LOG_INFO("I2CBridgeHal: IRQ thread started (hardware GPIO line %d)", irqLineOffset);
++        struct gpiod_edge_event_buffer *eventBuf = gpiod_edge_event_buffer_new(4);
++        if (!eventBuf) {
++            LOG_ERROR("I2CBridgeHal: could not allocate GPIO edge event buffer");
++            return;
++        }
++        while (threadRunning) {
++            int ret = gpiod_line_request_wait_edge_events(irqRequest, 100000000); // 100 ms
++            runHealthCheck();
++            if (ret > 0) {
++                gpiod_line_request_read_edge_events(irqRequest, eventBuf, 4);
++                fireCallback();
++            } else if (ret == 0 && irqEnabled && readIrqLine()) {
++                fireCallback();
++            }
++        }
++        gpiod_edge_event_buffer_free(eventBuf);
++    }
++
++    // No IRQ line: read the SX1262 IRQ flags over I2C, 100 ms when idle and 15 ms for ~150 ms after
++    // activity, to catch back-to-back packets (see pinephonepro-lora build log, step 10).
++    void pollingIrqLoop()
++    {
++        LOG_INFO("I2CBridgeHal: IRQ poll thread started (no hardware GPIO, adaptive interval)");
++        constexpr useconds_t POLL_NORMAL_US = 100000;
++        constexpr useconds_t POLL_FAST_US = 15000;
++        constexpr int FAST_POLL_COUNT = 10;
++        useconds_t pollInterval = POLL_NORMAL_US;
++        int fastPollRemaining = 0;
++        while (threadRunning) {
++            usleep(pollInterval);
++            if (terminated)
++                continue;
++            runHealthCheck();
++            if (!irqEnabled || !irqCallback.load())
++                continue;
++            if (readIrqFlagsOverI2C() & I2C_BRIDGE_DIO1_IRQS) {
++                fireCallback();
++                pollInterval = POLL_FAST_US;
++                fastPollRemaining = FAST_POLL_COUNT;
++            } else if (fastPollRemaining > 0 && --fastPollRemaining == 0) {
++                pollInterval = POLL_NORMAL_US;
++            }
++        }
++    }
++
++    static struct gpiod_chip *openChip(const std::string &spec)
++    {
++        if (spec.empty())
++            return nullptr;
++        if (spec.rfind("/dev/", 0) == 0)
++            return gpiod_chip_open(spec.c_str());
++        if (spec.rfind("gpiochip", 0) == 0)
++            return gpiod_chip_open(("/dev/" + spec).c_str());
++        // Otherwise treat it as a label, e.g. "1f02c00.pinctrl" (A64 R_PIO, bank PL).
++        DIR *dir = opendir("/dev");
++        if (!dir)
++            return nullptr;
++        struct gpiod_chip *found = nullptr;
++        while (struct dirent *ent = readdir(dir)) {
++            if (std::strncmp(ent->d_name, "gpiochip", 8) != 0)
++                continue;
++            std::string path = std::string("/dev/") + ent->d_name;
++            struct gpiod_chip *chip = gpiod_chip_open(path.c_str());
++            if (!chip)
++                continue;
++            struct gpiod_chip_info *info = gpiod_chip_get_info(chip);
++            bool match = info && spec == gpiod_chip_info_get_label(info);
++            if (info)
++                gpiod_chip_info_free(info);
++            if (match) {
++                found = chip;
++                break;
++            }
++            gpiod_chip_close(chip);
++        }
++        closedir(dir);
++        return found;
++    }
++
++    void setupIrqGpio(const std::string &chipSpec, const std::string &bias)
++    {
++        irqChip = openChip(chipSpec);
++        if (!irqChip) {
++            std::cerr << "I2CBridgeHal: warning: GPIO chip '" << chipSpec << "' not found, falling back to I2C polling"
++                      << std::endl;
++            return;
++        }
++        struct gpiod_line_settings *settings = gpiod_line_settings_new();
++        gpiod_line_settings_set_direction(settings, GPIOD_LINE_DIRECTION_INPUT);
++        gpiod_line_settings_set_edge_detection(settings, irqFallingEdge ? GPIOD_LINE_EDGE_FALLING : GPIOD_LINE_EDGE_RISING);
++        if (irqFallingEdge)
++            gpiod_line_settings_set_active_low(settings, true); // so readIrqLine() means "asserted"
++        if (bias == "pull-up")
++            gpiod_line_settings_set_bias(settings, GPIOD_LINE_BIAS_PULL_UP);
++        else if (bias == "pull-down")
++            gpiod_line_settings_set_bias(settings, GPIOD_LINE_BIAS_PULL_DOWN);
++        else if (bias == "disable")
++            gpiod_line_settings_set_bias(settings, GPIOD_LINE_BIAS_DISABLED);
++
++        unsigned int offset = (unsigned int)irqLineOffset;
++        struct gpiod_line_config *lineConfig = gpiod_line_config_new();
++        gpiod_line_config_add_line_settings(lineConfig, &offset, 1, settings);
++        struct gpiod_request_config *reqConfig = gpiod_request_config_new();
++        gpiod_request_config_set_consumer(reqConfig, "meshtasticd-lora-int");
++
++        irqRequest = gpiod_chip_request_lines(irqChip, reqConfig, lineConfig);
++
++        gpiod_request_config_free(reqConfig);
++        gpiod_line_config_free(lineConfig);
++        gpiod_line_settings_free(settings);
++
++        if (!irqRequest) {
++            std::cerr << "I2CBridgeHal: warning: could not request " << chipSpec << " line " << irqLineOffset << " ("
++                      << std::strerror(errno) << "), falling back to I2C polling" << std::endl;
++            gpiod_chip_close(irqChip);
++            irqChip = nullptr;
++        } else {
++            std::cout << "I2CBridgeHal: IRQ on " << chipSpec << " line " << irqLineOffset << " ("
++                      << (irqFallingEdge ? "falling" : "rising") << " edge)" << std::endl;
++        }
++    }
++
++    void cleanupIrqGpio()
++    {
++        if (irqRequest) {
++            gpiod_line_request_release(irqRequest);
++            irqRequest = nullptr;
++        }
++        if (irqChip) {
++            gpiod_chip_close(irqChip);
++            irqChip = nullptr;
++        }
++    }
++
++    // JF's sync dance, made unambiguous. Write a pattern into the SX1262 buffer, read it back and consume
++    // ring bytes until the whole pattern has gone past: the read pointer then sits exactly on a transaction
++    // boundary. The original matched any tail of a fixed pattern (two bytes "00 FF" were enough) and old
++    // copies of that pattern stay in the 128-byte ring, so after an over-read it could "sync" onto stale
++    // data and leave every later read shifted - the repeating garbage frames seen after a recovery.
++    // Now: a fresh pattern each time, all 9 bytes must match in order, then GetStatus must make sense.
++    bool syncOnceLocked()
++    {
++        uint8_t pattern[9];
++        uint32_t x = (uint32_t)nowUs() ^ (++syncSeed * 0x9E3779B9u);
++        for (auto &b : pattern) {
++            x ^= x << 13;
++            x ^= x >> 17;
++            x ^= x << 5;
++            b = (uint8_t)x;
++        }
++        pattern[0] |= 0x01; // never all zero: an over-read ring returns 0x00
++
++        uint8_t cmdIdle[] = {I2C_BRIDGE_CMD_TRANSMIT, 0x80, 0x00}; // SetStandby(STDBY_RC)
++        uint8_t cmdBufIdx[] = {I2C_BRIDGE_CMD_TRANSMIT, 0x8F, 0x00, 0x00};
++        uint8_t cmdWrite[3 + sizeof(pattern)] = {I2C_BRIDGE_CMD_TRANSMIT, 0x0E, 0x00};
++        std::memcpy(cmdWrite + 3, pattern, sizeof(pattern));
++        uint8_t cmdRead[4 + sizeof(pattern)] = {I2C_BRIDGE_CMD_TRANSMIT, 0x1E, 0x00, 0x00};
++        if (::write(i2cFd, cmdIdle, sizeof(cmdIdle)) != (ssize_t)sizeof(cmdIdle))
++            return false;
++        usleep(1000);
++        (void)::write(i2cFd, cmdBufIdx, sizeof(cmdBufIdx));
++        usleep(1000);
++        (void)::write(i2cFd, cmdWrite, sizeof(cmdWrite));
++        usleep(1000);
++        (void)::write(i2cFd, cmdRead, sizeof(cmdRead));
++        usleep(1000);
++
++        uint8_t window[sizeof(pattern)] = {};
++        int count = 0;
++        bool found = false;
++        while (!found && count < I2C_BRIDGE_SYNC_MAX_BYTES + 64) {
++            uint8_t byte = 0;
++            if (read(i2cFd, &byte, 1) != 1)
++                return false;
++            std::memmove(window, window + 1, sizeof(window) - 1);
++            window[sizeof(window) - 1] = byte;
++            count++;
++            found = count >= (int)sizeof(pattern) && std::memcmp(window, pattern, sizeof(pattern)) == 0;
++        }
++        if (!found) {
++            std::cerr << "I2CBridgeHal: sync pattern not seen in " << count << " bytes" << std::endl;
++            return false;
++        }
++        noteAck();
++        uint8_t so[2] = {0xC0, 0x00}, si[2] = {};
++        spiTransferLocked(so, sizeof(so), si);
++        const uint8_t mode = (si[1] >> 4) & 7;
++        if (inError || mode < 2 || mode == 7) {
++            std::cerr << "I2CBridgeHal: pattern found after " << count << " bytes but GetStatus=0x" << std::hex << (int)si[1]
++                      << std::dec << ", retrying" << std::endl;
++            return false;
++        }
++        std::cout << "I2CBridgeHal: buffer sync OK after " << count << " bytes (status 0x" << std::hex << (int)si[1] << std::dec
++                  << ")" << std::endl;
++        return true;
++    }
++
++    void syncI2CBuffer()
++    {
++        std::lock_guard<std::mutex> lock(i2cMutex);
++        std::cout << "I2CBridgeHal: synchronizing ATtiny84 buffer..." << std::endl;
++        for (int attempt = 0; attempt < I2C_BRIDGE_SYNC_ATTEMPTS; attempt++) {
++            if (syncOnceLocked()) {
++                healthCheckRequested = false;
++                lastHealthUs = nowUs();
++                return;
++            }
++            usleep(10000);
++        }
++        std::cerr << "I2CBridgeHal: buffer sync FAILED after " << I2C_BRIDGE_SYNC_ATTEMPTS << " attempts" << std::endl;
++        inError = true;
++    }
++};
++
++#endif // PORTDUINO_LINUX_HARDWARE
+diff --git a/src/platform/portduino/PortduinoGlue.cpp b/src/platform/portduino/PortduinoGlue.cpp
+index e0272152a..0c94bd699 100644
+--- a/src/platform/portduino/PortduinoGlue.cpp
++++ b/src/platform/portduino/PortduinoGlue.cpp
+@@ -91,6 +91,39 @@ portduino_status_struct portduino_status;
+ std::ofstream traceFile;
+ std::ofstream JSONFile;
+ std::unique_ptr<Ch341Hal> ch341Hal;
++#ifdef HAS_I2C_BRIDGE_HAL
++#include <csignal>
++std::unique_ptr<I2CBridgeHal> i2cBridgeHal;
++
++std::unique_ptr<I2CBridgeHal> makeI2CBridgeHal()
++{
++    return std::make_unique<I2CBridgeHal>(portduino_config.lora_i2c_device, (uint8_t)portduino_config.lora_i2c_address,
++                                          portduino_config.lora_irq_gpio_chip, portduino_config.lora_irq_gpio_line,
++                                          portduino_config.lora_irq_gpio_edge == "falling", portduino_config.lora_irq_gpio_bias,
++                                          portduino_config.lora_busy_pin.enabled ? portduino_config.lora_busy_pin.pin : -1);
++}
++
++void i2cBridgeNoteBadFrame()
++{
++    if (i2cBridgeHal)
++        i2cBridgeHal->noteBadFrame();
++}
++
++// Leave the ATtiny84 at a transaction boundary on exit or SIGTERM/SIGINT. If meshtasticd dies
++// mid-transaction the ATtiny's USI state machine hangs until the phone is fully powered off.
++static void i2cBridgeCleanup()
++{
++    if (i2cBridgeHal)
++        i2cBridgeHal->term();
++}
++
++static void i2cBridgeSignalHandler(int sig)
++{
++    i2cBridgeCleanup();
++    signal(sig, SIG_DFL);
++    raise(sig);
++}
++#endif
+ char *configPath = nullptr;
+ char *optionMac = nullptr;
+ bool verboseEnabled = false;
+@@ -863,6 +896,22 @@ void portduinoSetup()
+             portduino_config.mac_address = macBuf;
+         }
+     }
++#ifdef HAS_I2C_BRIDGE_HAL
++    else if (portduino_config.lora_spi_dev == "i2c-bridge") {
++        try {
++            i2cBridgeHal = makeI2CBridgeHal();
++        } catch (std::exception &e) {
++            std::cerr << e.what() << std::endl;
++            std::cerr << "Could not initialize the LoRa I2C bridge! Is the back cover seated? Try: i2cdetect -y "
++                      << portduino_config.lora_i2c_device.substr(portduino_config.lora_i2c_device.find_last_of('-') + 1)
++                      << std::endl;
++            exit(EXIT_FAILURE);
++        }
++        std::atexit(i2cBridgeCleanup);
++        signal(SIGTERM, i2cBridgeSignalHandler);
++        signal(SIGINT, i2cBridgeSignalHandler);
++    }
++#endif
+ 
+     getMacAddr(dmac);
+ #ifndef PIO_UNIT_TESTING
+@@ -897,7 +946,9 @@ void portduinoSetup()
+     gpioInit(max_GPIO + 1); // Done here so we can inform Portduino how many GPIOs we need.
+ 
+     // A ch341 adapter drives its Lora pins over USB, and a transparent radio has none here: leave those lines alone.
+-    const bool loraPinsUnused = portduino_config.lora_spi_dev == "ch341" || portduino_config.lora_module == use_transparent;
++    // The PineDio backplate's ATtiny84 ("i2c-bridge") drives CS/RESET/BUSY itself, and its INT line is owned by the HAL.
++    const bool loraPinsUnused = portduino_config.lora_spi_dev == "ch341" || portduino_config.lora_spi_dev == "i2c-bridge" ||
++                                portduino_config.lora_module == use_transparent;
+ 
+     // Need to bind all the configured GPIO pins so they're not simulated
+     // TODO: If one of these fails, we should log and terminate
+@@ -980,7 +1031,8 @@ void portduinoSetup()
+     }
+ 
+     // Only initialize the radio pins when dealing with real, kernel controlled SPI hardware
+-    if (portduino_config.lora_spi_dev != "" && portduino_config.lora_spi_dev != "ch341") {
++    if (portduino_config.lora_spi_dev != "" && portduino_config.lora_spi_dev != "ch341" &&
++        portduino_config.lora_spi_dev != "i2c-bridge") {
+         SPI.begin(portduino_config.lora_spi_dev.c_str());
+     }
+ 
+@@ -1215,6 +1267,14 @@ bool loadConfig(const char *configPath)
+             portduino_config.lora_spi_dev = yamlConfig["Lora"]["spidev"].as<std::string>("spidev0.0");
+             if (portduino_config.lora_module == use_transparent) {
+                 portduino_config.lora_spi_dev = ""; // the radio is on the other node, so leave the SPI bus alone
++            } else if (portduino_config.lora_spi_dev == "i2c-bridge") {
++                // PineDio LoRa backplate: SPI is proxied over I2C by the ATtiny84 bridge.
++                portduino_config.lora_i2c_device = yamlConfig["Lora"]["I2CDevice"].as<std::string>("/dev/i2c-3");
++                portduino_config.lora_i2c_address = yamlConfig["Lora"]["I2CAddress"].as<int>(0x28);
++                portduino_config.lora_irq_gpio_chip = yamlConfig["Lora"]["IRQ_GPIO_CHIP"].as<std::string>("");
++                portduino_config.lora_irq_gpio_line = yamlConfig["Lora"]["IRQ_GPIO_LINE"].as<int>(-1);
++                portduino_config.lora_irq_gpio_edge = yamlConfig["Lora"]["IRQ_GPIO_EDGE"].as<std::string>("rising");
++                portduino_config.lora_irq_gpio_bias = yamlConfig["Lora"]["IRQ_GPIO_BIAS"].as<std::string>("");
+             } else if (portduino_config.lora_spi_dev != "ch341") {
+                 if (portduino_config.lora_spi_dev.rfind("/dev/", 0) != 0)
+                     portduino_config.lora_spi_dev = "/dev/" + portduino_config.lora_spi_dev;
+diff --git a/src/platform/portduino/PortduinoGlue.h b/src/platform/portduino/PortduinoGlue.h
+index 848f89e1b..28c2d987d 100644
+--- a/src/platform/portduino/PortduinoGlue.h
++++ b/src/platform/portduino/PortduinoGlue.h
+@@ -25,6 +25,7 @@ extern struct portduino_status_struct {
+ } portduino_status;
+ 
+ #include "platform/portduino/USBHal.h"
++#include "platform/portduino/I2CBridgeHal.h"
+ 
+ // Product strings for auto-configuration
+ // {"PRODUCT_STRING", "CONFIG.YAML"}
+@@ -126,6 +127,11 @@ extern std::ofstream traceFile;
+ extern std::ofstream JSONFile;
+ 
+ extern std::unique_ptr<Ch341Hal> ch341Hal;
++#ifdef HAS_I2C_BRIDGE_HAL
++extern std::unique_ptr<I2CBridgeHal> i2cBridgeHal;
++std::unique_ptr<I2CBridgeHal> makeI2CBridgeHal();
++void i2cBridgeNoteBadFrame();
++#endif
+ int initGPIOPin(int pinNum, const std::string &gpioChipname, int line);
+ bool loadConfig(const char *configPath);
+ 
+@@ -211,6 +217,13 @@ extern struct portduino_config_struct {
+     bool tcxo_optional = false;
+     int lora_usb_pid = 0x5512;
+     int lora_usb_vid = 0x1A86;
++    // spidev: i2c-bridge (PineDio LoRa backplate: ATtiny84 I2C-to-SPI bridge)
++    std::string lora_i2c_device = "/dev/i2c-3";
++    int lora_i2c_address = 0x28;
++    std::string lora_irq_gpio_chip = "";
++    int lora_irq_gpio_line = -1;
++    std::string lora_irq_gpio_edge = "rising";
++    std::string lora_irq_gpio_bias = "";
+     int spiSpeed = 2000000;
+     // Full node numbers whose LoRa frames are dropped on receive by their low byte (testing only).
+     std::vector<uint32_t> ignore_relay_nodes;
+@@ -452,6 +465,17 @@ extern struct portduino_config_struct {
+                 lora_spi_dev = lora_spi_dev.substr(5);
+             out << YAML::Key << "spidev" << YAML::Value << lora_spi_dev;
+         }
++        if (lora_spi_dev == "i2c-bridge") {
++            out << YAML::Key << "I2CDevice" << YAML::Value << lora_i2c_device;
++            out << YAML::Key << "I2CAddress" << YAML::Value << YAML::Hex << lora_i2c_address;
++            if (lora_irq_gpio_line >= 0) {
++                out << YAML::Key << "IRQ_GPIO_CHIP" << YAML::Value << lora_irq_gpio_chip;
++                out << YAML::Key << "IRQ_GPIO_LINE" << YAML::Value << lora_irq_gpio_line;
++                out << YAML::Key << "IRQ_GPIO_EDGE" << YAML::Value << lora_irq_gpio_edge;
++                if (lora_irq_gpio_bias != "")
++                    out << YAML::Key << "IRQ_GPIO_BIAS" << YAML::Value << lora_irq_gpio_bias;
++            }
++        }
+         if (lora_usb_serial_num != "")
+             out << YAML::Key << "USB_Serialnum" << YAML::Value << lora_usb_serial_num;
+         if (spiSpeed != 2000000)

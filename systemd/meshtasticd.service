@@ -1,0 +1,19 @@
+[Unit]
+Description=Meshtastic daemon (PineDio LoRa backplate, I2C bridge)
+After=local-fs.target systemd-modules-load.service bluetooth.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+# Start only when the backplate answers on the pogo I2C bus; otherwise the unit just stays inactive
+# and meshtasticd-lora-detect.timer starts it once the backplate is attached.
+ExecCondition=/usr/local/sbin/pinephone-lora-present
+ExecStart=/usr/local/bin/meshtasticd --config=/etc/meshtasticd/config.yaml --fsdir=/var/lib/meshtasticd
+KillSignal=SIGTERM
+TimeoutStopSec=10
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,22 @@
+#!/bin/sh
+# Exit 0 if the PineDio LoRa backplate (ATtiny84 I2C-SPI bridge at 0x28 on the pogo I2C bus) answers, 1 if not.
+# Used as ExecCondition= of meshtasticd.service and by meshtasticd-lora-detect.service.
+# Never probes while meshtasticd runs: a stray read would shift the bridge's MISO ring under it.
+BUS=3
+ADDR=0x28
+DEV=/dev/i2c-$BUS
+
+if systemctl is-active --quiet meshtasticd.service || pgrep -x meshtasticd >/dev/null 2>&1; then
+    # Already running means the backplate was there when it started; don't touch the bus.
+    exit 0
+fi
+[ -e "$DEV" ] || modprobe i2c-dev 2>/dev/null
+[ -e "$DEV" ] || exit 1
+# One-byte read: ACK = present. meshtasticd resyncs the ring on start, so the consumed byte doesn't matter.
+for i in 1 2 3; do
+    if /usr/sbin/i2ctransfer -y "$BUS" "r1@$ADDR" >/dev/null 2>&1; then
+        exit 0
+    fi
+    sleep 0.2
+done
+exit 1

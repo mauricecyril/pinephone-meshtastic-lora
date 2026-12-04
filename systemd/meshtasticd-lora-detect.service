@@ -1,0 +1,7 @@
+[Unit]
+Description=Start meshtasticd if the PineDio LoRa backplate is attached
+
+[Service]
+Type=oneshot
+# The ExecCondition of meshtasticd.service does the probing; starting an already active unit is a no-op.
+ExecStart=/bin/sh -c 'systemctl is-active --quiet meshtasticd.service || ! /usr/local/sbin/pinephone-lora-present || systemctl start --no-block meshtasticd.service'

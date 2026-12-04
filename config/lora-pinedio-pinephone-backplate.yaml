@@ -1,0 +1,18 @@
+Meta:
+  name: PineDio LoRa backplate on the original PinePhone (I2C bridge)
+  support: community
+# SX1262 behind an ATtiny84 I2C-to-SPI bridge at 0x28 on the pogo pins.
+# Original PinePhone: pogo I2C = TWI2 (1c2b400.i2c) = /dev/i2c-3; pogo INT = PL12 = 1f02c00.pinctrl line 12.
+# IRQ_GPIO_LINE: -1 polls the radio over I2C. Set 12 only after gpiomon shows PL12 toggling on RX/TX.
+Lora:
+  Module: sx1262
+  CS: 0
+  IRQ: 10
+  Busy: 11
+  spidev: i2c-bridge
+  I2CDevice: /dev/i2c-3
+  I2CAddress: 0x28
+  IRQ_GPIO_CHIP: 1f02c00.pinctrl
+  IRQ_GPIO_LINE: -1
+  IRQ_GPIO_EDGE: rising
+  DIO2_AS_RF_SWITCH: true
